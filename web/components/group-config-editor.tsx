@@ -2742,16 +2742,20 @@ export function KeywordReplySection({
   }
 
   function addRule() {
+    const newId = crypto.randomUUID();
+    setExpandedIds((prev) => [...prev, newId]);
     onChange([
       ...rules,
       {
-        id: crypto.randomUUID(),
+        id: newId,
         name: "",
         enabled: true,
         match_type: "fuzzy",
         keywords: [],
         case_sensitive: false,
         reply_text: "",
+        buttons: [],
+        parse_mode: "html",
         auto_delete_seconds: 0,
         cooldown_seconds: 0,
         skip_admins: true,
@@ -2963,8 +2967,80 @@ export function KeywordReplySection({
                           updateRule(rule.id, { reply_text: e.target.value })
                         }
                         className="min-h-[140px] font-mono text-xs"
-                        placeholder="支持变量 {user} {group} {keyword}，HTML 格式"
+                        placeholder="支持变量 {user} {group} {keyword}，HTML 格式可直接填网址无需转义句点"
                       />
+                    </div>
+
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-[var(--text-muted)]">
+                        链接按钮（可选）
+                      </p>
+                      <div className="space-y-2">
+                        {(rule.buttons ?? []).map((button, btnIdx) => (
+                          <div
+                            key={btnIdx}
+                            className="grid gap-2 md:grid-cols-[1fr_2fr_auto]"
+                          >
+                            <Input
+                              disabled={inherited}
+                              value={button.text}
+                              onChange={(e) => {
+                                const nextButtons = (rule.buttons ?? []).map(
+                                  (b, i) =>
+                                    i === btnIdx
+                                      ? { ...b, text: e.target.value }
+                                      : b,
+                                );
+                                updateRule(rule.id, { buttons: nextButtons });
+                              }}
+                              placeholder="按钮文字（如：前往发电）"
+                            />
+                            <Input
+                              disabled={inherited}
+                              value={button.url}
+                              onChange={(e) => {
+                                const nextButtons = (rule.buttons ?? []).map(
+                                  (b, i) =>
+                                    i === btnIdx
+                                      ? { ...b, url: e.target.value }
+                                      : b,
+                                );
+                                updateRule(rule.id, { buttons: nextButtons });
+                              }}
+                              placeholder="https://example.com"
+                            />
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              disabled={inherited}
+                              onClick={() =>
+                                updateRule(rule.id, {
+                                  buttons: (rule.buttons ?? []).filter(
+                                    (_, i) => i !== btnIdx,
+                                  ),
+                                })
+                              }
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        ))}
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          disabled={inherited}
+                          onClick={() =>
+                            updateRule(rule.id, {
+                              buttons: [
+                                ...(rule.buttons ?? []),
+                                { text: "", url: "" },
+                              ],
+                            })
+                          }
+                        >
+                          + 添加按钮
+                        </Button>
+                      </div>
                     </div>
 
                     <div className="grid gap-4 md:grid-cols-2">

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
@@ -322,6 +323,23 @@ func ValidateGuardPolicy(policy GuardPolicy) error {
 		// cooldown window on every trigger.
 		if err := messagefmt.ValidateTemplate(rule.ReplyText, rule.ParseMode); err != nil {
 			return fmt.Errorf("messages.keyword_replies[%d].reply_text is not valid for parse_mode %q: %w", index, messagefmt.ResolveParseMode(rule.ParseMode), err)
+		}
+		for btnIndex, button := range rule.Buttons {
+			text := strings.TrimSpace(button.Text)
+			link := strings.TrimSpace(button.URL)
+			if text == "" && link == "" {
+				continue
+			}
+			if text == "" || link == "" {
+				return fmt.Errorf("messages.keyword_replies[%d].buttons[%d] 按钮文本和链接都必须填写", index, btnIndex)
+			}
+			parsed, err := url.ParseRequestURI(link)
+			if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+				return fmt.Errorf("messages.keyword_replies[%d].buttons[%d].url 必须是完整 URL", index, btnIndex)
+			}
+			if parsed.Scheme != "http" && parsed.Scheme != "https" {
+				return fmt.Errorf("messages.keyword_replies[%d].buttons[%d].url 不支持 %s://，仅支持 http:// 或 https://", index, btnIndex, parsed.Scheme)
+			}
 		}
 	}
 

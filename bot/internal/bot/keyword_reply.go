@@ -116,11 +116,15 @@ func (s *Service) tryKeywordReply(ctx context.Context, msg *tele.Message, policy
 
 		rendered := renderKeywordReply(msg, keyword, replyText, rule.ParseMode)
 		parseMode := resolveParseMode(rule.ParseMode)
-		sent, sendErr := s.sendThrottled(ctx, msg.Chat, rendered, &tele.SendOptions{
+		sendOpts := &tele.SendOptions{
 			ParseMode:             parseMode,
 			DisableWebPagePreview: true,
 			ReplyTo:               msg,
-		})
+		}
+		if markup := buildKeywordReplyMarkup(rule.Buttons); markup != nil {
+			sendOpts.ReplyMarkup = markup
+		}
+		sent, sendErr := s.sendThrottled(ctx, msg.Chat, rendered, sendOpts)
 		if sendErr != nil {
 			if releaseCooldown != nil {
 				releaseCooldown()
@@ -372,3 +376,25 @@ func mergeKeywordReplyStats(ctx context.Context, rdb redis.Cmdable, chatID int64
 
 	return merged
 }
+
+func buildKeywordReplyMarkup(buttons []config.KeywordReplyButton) *tele.ReplyMarkup {
+	if len(buttons) == 0 {
+		return nil
+	}
+	markup := &tele.ReplyMarkup{}
+	rows := make([]tele.Row, 0, len(buttons))
+	for _, button := range buttons {
+		text := strings.TrimSpace(button.Text)
+		link := strings.TrimSpace(button.URL)
+		if text == "" || link == "" {
+			continue
+		}
+		rows = append(rows, markup.Row(tele.Btn{Text: text, URL: link}))
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	markup.Inline(rows...)
+	return markup
+}
+

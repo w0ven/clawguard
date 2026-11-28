@@ -1904,6 +1904,29 @@ func sanitizeKeywordReplyRuntimeFields(payload map[string]any) {
 		}
 		delete(rule, "trigger_count")
 		delete(rule, "last_triggered_at")
+		if rawButtons, hasButtons := rule["buttons"].([]any); hasButtons {
+			cleaned := make([]any, 0, len(rawButtons))
+			for _, rawBtn := range rawButtons {
+				btnMap, ok := rawBtn.(map[string]any)
+				if !ok || btnMap == nil {
+					cleaned = append(cleaned, rawBtn)
+					continue
+				}
+				textVal, _ := btnMap["text"].(string)
+				urlVal, _ := btnMap["url"].(string)
+				if strings.TrimSpace(textVal) == "" && strings.TrimSpace(urlVal) == "" {
+					continue
+				}
+				btnMap["text"] = strings.TrimSpace(textVal)
+				btnMap["url"] = strings.TrimSpace(urlVal)
+				cleaned = append(cleaned, btnMap)
+			}
+			if len(cleaned) == 0 {
+				delete(rule, "buttons")
+			} else {
+				rule["buttons"] = cleaned
+			}
+		}
 	}
 }
 

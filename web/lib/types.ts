@@ -182,6 +182,11 @@ export type ActionFeedback = {
   parse_mode?: string;
 };
 
+export type KeywordReplyButton = {
+  text: string;
+  url: string;
+};
+
 export type KeywordReplyRule = {
   id: string;
   name: string;
@@ -190,6 +195,7 @@ export type KeywordReplyRule = {
   keywords: string[];
   case_sensitive: boolean;
   reply_text: string;
+  buttons?: KeywordReplyButton[];
   auto_delete_seconds: number;
   cooldown_seconds: number;
   skip_admins?: boolean;

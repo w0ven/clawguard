@@ -173,20 +173,26 @@ type MessagesPolicy struct {
 	KeywordReplies []KeywordReplyRule `json:"keyword_replies"`
 }
 
+type KeywordReplyButton struct {
+	Text string `json:"text"`
+	URL  string `json:"url"`
+}
+
 type KeywordReplyRule struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	Enabled           bool     `json:"enabled"`
-	MatchType         string   `json:"match_type"`
-	Keywords          []string `json:"keywords"`
-	CaseSensitive     bool     `json:"case_sensitive"`
-	ReplyText         string   `json:"reply_text"`
-	AutoDeleteSeconds int      `json:"auto_delete_seconds"`
-	CooldownSeconds   int      `json:"cooldown_seconds"`
-	SkipAdmins        bool     `json:"skip_admins"`
-	ParseMode         string   `json:"parse_mode,omitempty"`
-	TriggerCount      int64    `json:"trigger_count,omitempty"`
-	LastTriggeredAt   *string  `json:"last_triggered_at,omitempty"`
+	ID                string               `json:"id"`
+	Name              string               `json:"name"`
+	Enabled           bool                 `json:"enabled"`
+	MatchType         string               `json:"match_type"`
+	Keywords          []string             `json:"keywords"`
+	CaseSensitive     bool                 `json:"case_sensitive"`
+	ReplyText         string               `json:"reply_text"`
+	Buttons           []KeywordReplyButton `json:"buttons,omitempty"`
+	AutoDeleteSeconds int                  `json:"auto_delete_seconds"`
+	CooldownSeconds   int                  `json:"cooldown_seconds"`
+	SkipAdmins        bool                 `json:"skip_admins"`
+	ParseMode         string               `json:"parse_mode,omitempty"`
+	TriggerCount      int64                `json:"trigger_count,omitempty"`
+	LastTriggeredAt   *string              `json:"last_triggered_at,omitempty"`
 }
 
 type AntiSpamPolicy struct {
@@ -659,6 +665,27 @@ func applyMessagesDefaults(policy *MessagesPolicy) {
 	}
 	if policy.KeywordReplies == nil {
 		policy.KeywordReplies = []KeywordReplyRule{}
+		return
+	}
+	for i := range policy.KeywordReplies {
+		if len(policy.KeywordReplies[i].Buttons) == 0 {
+			policy.KeywordReplies[i].Buttons = nil
+			continue
+		}
+		clean := make([]KeywordReplyButton, 0, len(policy.KeywordReplies[i].Buttons))
+		for _, btn := range policy.KeywordReplies[i].Buttons {
+			text := strings.TrimSpace(btn.Text)
+			link := strings.TrimSpace(btn.URL)
+			if text == "" && link == "" {
+				continue
+			}
+			clean = append(clean, KeywordReplyButton{Text: text, URL: link})
+		}
+		if len(clean) == 0 {
+			policy.KeywordReplies[i].Buttons = nil
+		} else {
+			policy.KeywordReplies[i].Buttons = clean
+		}
 	}
 }
 

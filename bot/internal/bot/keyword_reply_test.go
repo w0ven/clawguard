@@ -117,3 +117,49 @@ func TestMaybeKeywordReplyDoesNotStopModeration(t *testing.T) {
 		t.Fatalf("send calls = %d, want 1; send error must be swallowed by maybeKeywordReply", got)
 	}
 }
+
+func TestBuildKeywordReplyMarkupAndValidation(t *testing.T) {
+	if got := buildKeywordReplyMarkup(nil); got != nil {
+		t.Fatalf("expected nil markup for empty buttons, got %+v", got)
+	}
+	markup := buildKeywordReplyMarkup([]config.KeywordReplyButton{
+		{Text: "  ", URL: "  "},
+		{Text: " ⚡ 前往发电 ", URL: " https://lanpu.xyz/ "},
+	})
+	if markup == nil || len(markup.InlineKeyboard) != 1 || len(markup.InlineKeyboard[0]) != 1 {
+		t.Fatalf("unexpected inline keyboard: %+v", markup)
+	}
+	btn := markup.InlineKeyboard[0][0]
+	if btn.Text != "⚡ 前往发电" || btn.URL != "https://lanpu.xyz/" {
+		t.Fatalf("unexpected button %+v", btn)
+	}
+
+	validPolicy := keywordReplyPolicy("发电", 0)
+	validPolicy.Messages.KeywordReplies[0].ParseMode = "html"
+	validPolicy.Messages.KeywordReplies[0].ReplyText = "发电支持"
+	validPolicy.Messages.KeywordReplies[0].Buttons = []config.KeywordReplyButton{
+		{Text: "前往发电", URL: "https://lanpu.xyz/"},
+	}
+	if err := config.ValidateGuardPolicy(validPolicy); err != nil {
+		t.Fatalf("expected valid policy with https button, got %v", err)
+	}
+
+	invalidPolicy := validPolicy
+	invalidPolicy.Messages.KeywordReplies = []config.KeywordReplyRule{validPolicy.Messages.KeywordReplies[0]}
+	invalidPolicy.Messages.KeywordReplies[0].Buttons = []config.KeywordReplyButton{
+		{Text: "前往发电", URL: "javascript:alert(1)"},
+	}
+	if err := config.ValidateGuardPolicy(invalidPolicy); err == nil {
+		t.Fatal("expected non-http(s) button URL to fail validation")
+	}
+
+	missingURLPolicy := validPolicy
+	missingURLPolicy.Messages.KeywordReplies = []config.KeywordReplyRule{validPolicy.Messages.KeywordReplies[0]}
+	missingURLPolicy.Messages.KeywordReplies[0].Buttons = []config.KeywordReplyButton{
+		{Text: "前往发电", URL: ""},
+	}
+	if err := config.ValidateGuardPolicy(missingURLPolicy); err == nil {
+		t.Fatal("expected missing button URL to fail validation")
+	}
+}
+
