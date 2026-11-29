@@ -116,6 +116,7 @@ type FilterConfig struct {
 	BotWhitelist             []string                   `json:"bot_whitelist"`     // username (without @)
 	BanBotInviterOnViolation bool                       `json:"ban_bot_inviter_on_violation"`
 	BanSenderChats           bool                       `json:"ban_sender_chats"`
+	SenderChatsAction        string                     `json:"sender_chats_action,omitempty"` // "delete" | "delete_ban"
 }
 
 // FilterDeletedAccountPolicy permanently bans users whose display name or
@@ -353,6 +354,7 @@ var DefaultPolicy = GuardPolicy{
 		BotWhitelist:             []string{},
 		BanBotInviterOnViolation: false,
 		BanSenderChats:           false,
+		SenderChatsAction:        "delete_ban",
 	},
 	Messages: MessagesPolicy{
 		KeywordReplies: []KeywordReplyRule{},
@@ -636,6 +638,10 @@ func applyFilterDefaults(policy *FilterConfig) {
 	}
 	if policy.NewUser.MaxMessagesPerMinute < 0 {
 		policy.NewUser.MaxMessagesPerMinute = DefaultPolicy.Filter.NewUser.MaxMessagesPerMinute
+	}
+	policy.SenderChatsAction = strings.TrimSpace(strings.ToLower(policy.SenderChatsAction))
+	if policy.SenderChatsAction == "" {
+		policy.SenderChatsAction = DefaultPolicy.Filter.SenderChatsAction
 	}
 }
 

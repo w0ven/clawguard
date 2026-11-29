@@ -272,6 +272,9 @@ func ValidateGuardPolicy(policy GuardPolicy) error {
 	if !oneOf(policy.Filter.OtherBotsAction, "off", "audit", "kick", "ban") {
 		return fmt.Errorf("filter.other_bots_action has unsupported value %q", policy.Filter.OtherBotsAction)
 	}
+	if !oneOfDefault(policy.Filter.SenderChatsAction, "delete", "delete_ban") {
+		return fmt.Errorf("filter.sender_chats_action has unsupported value %q", policy.Filter.SenderChatsAction)
+	}
 	if policy.Filter.NewUser.MaxMessagesPerMinute < 0 {
 		return fmt.Errorf("filter.new_user.max_messages_per_minute must not be negative")
 	}

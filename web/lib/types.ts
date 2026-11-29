@@ -57,6 +57,7 @@ export type GuardPolicy = {
     bot_whitelist: string[];
     ban_bot_inviter_on_violation: boolean;
     ban_sender_chats: boolean;
+    sender_chats_action?: string;
   };
   messages: {
     keyword_replies: KeywordReplyRule[];

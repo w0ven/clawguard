@@ -336,8 +336,19 @@ export const fieldDescriptors: FieldDescriptor[] = [
     tab: "filter",
     path: ["filter", "ban_sender_chats"],
     label: "杀皮套人",
-    description: "删除并封禁频道身份发言",
+    description: "拦截频道马甲身份发言（本群匿名管理与关联通知频道自动豁免）",
     kind: "switch",
+  },
+  {
+    tab: "filter",
+    path: ["filter", "sender_chats_action"],
+    label: "杀皮套人动作",
+    description: "选择仅删除频道马甲消息，还是删除并拉黑该频道身份",
+    kind: "select",
+    options: [
+      { label: "仅删除消息（不拉黑）", value: "delete" },
+      { label: "删除并封禁频道身份", value: "delete_ban" },
+    ],
   },
   {
     tab: "filter",

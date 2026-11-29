@@ -344,13 +344,18 @@ func (s *Service) handleSenderChatMessage(ctx context.Context, msg *tele.Message
 		return false, nil
 	}
 
-	action := "delete_ban"
+	configuredAction := strings.TrimSpace(strings.ToLower(policy.Filter.SenderChatsAction))
+	if configuredAction != "delete" {
+		configuredAction = "delete_ban"
+	}
+
+	action := configuredAction
 	if actionsPaused {
-		action = "skipped_paused:delete_ban"
+		action = "skipped_paused:" + configuredAction
 	} else {
 		if err := s.deleteMessage(msg); err != nil {
 			if errors.Is(err, errActionsPaused) {
-				action = "skipped_paused:delete_ban"
+				action = "skipped_paused:" + configuredAction
 			} else {
 				s.logger.Warn("delete sender_chat message failed", zap.Error(err), zap.Int64("chat_id", msg.Chat.ID), zap.Int64("sender_chat_id", msg.SenderChat.ID), zap.Int("message_id", msg.ID))
 			}

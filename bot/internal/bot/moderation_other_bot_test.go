@@ -664,6 +664,41 @@ func TestHandleSenderChatMessageSkipsAutomaticForward(t *testing.T) {
 	}
 }
 
+func TestHandleSenderChatMessageDeleteOnlyDoesNotBan(t *testing.T) {
+	policy := config.DefaultPolicy
+	policy.Filter.BanSenderChats = true
+	policy.Filter.SenderChatsAction = "delete"
+	db := newOtherBotMockDB(policy)
+	botClient, transport := newMockTelegramBot(t, "")
+	svc := &Service{logger: zap.NewNop(), queries: store.New(db), bot: botClient, sender: botClient, sendLimiter: NewSendLimiter()}
+	msg := &tele.Message{
+		ID:         555,
+		Text:       "channel persona chat",
+		Chat:       &tele.Chat{ID: -1001, Title: "group", Type: tele.ChatSuperGroup},
+		SenderChat: &tele.Chat{ID: -2009, Title: "Jon Snow", Username: "Jonsnowok", Type: tele.ChatChannel},
+	}
+
+	handled, err := svc.handleSenderChatMessage(context.Background(), msg, policy, false)
+	if err != nil {
+		t.Fatalf("handleSenderChatMessage() error = %v", err)
+	}
+	if !handled {
+		t.Fatal("handleSenderChatMessage() handled = false, want true")
+	}
+	methods := transport.Methods()
+	if !containsString(methods, "deleteMessage") {
+		t.Fatalf("methods = %v, want deleteMessage", methods)
+	}
+	if containsString(methods, "banChatSenderChat") {
+		t.Fatalf("methods = %v, want NO banChatSenderChat when sender_chats_action=delete", methods)
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if len(db.violations) != 1 || db.violations[0].Action != "delete" {
+		t.Fatalf("violations = %+v, want single action=delete", db.violations)
+	}
+}
+
 func TestMaybeBanBotInviterAfterViolationBansAndAnnounces(t *testing.T) {
 	policy := config.DefaultPolicy
 	policy.Filter.BanBotInviterOnViolation = true
