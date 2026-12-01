@@ -2426,15 +2426,71 @@ func (s *Service) HandleVerificationExpiry(ctx context.Context, pending store.Pe
 		dispatchKey = membershipCleanupKey("prompt_failure", pending.ChatID, pending.UserID, cleanupMeta.MembershipGeneration)
 		dispatchKind = "prompt_failure"
 	}
+	executedCleanup := false
+	canRetryCleanup := func(retryCtx context.Context) (bool, error) {
+		state, stateErr := s.GetSystemState(retryCtx)
+		if stateErr != nil || state.Frozen || state.ActionsPaused {
+			return false, stateErr
+		}
+		if pause, _ := s.deferredExemption(retryCtx, chat, user); pause {
+			return false, nil
+		}
+		if pending.Method == "cleanup" && cleanupMeta.MembershipGeneration != "" {
+			currentSession, sessionErr := s.membershipSessionCurrent(retryCtx, pending.ChatID, pending.UserID, cleanupMeta.MembershipGeneration)
+			if sessionErr != nil || !currentSession {
+				return false, sessionErr
+			}
+		}
+		currentPending, claimErr := s.pendingVerificationClaimCurrent(retryCtx, pending)
+		if claimErr != nil || !currentPending {
+			return false, claimErr
+		}
+		if pending.Method == "turnstile_hcaptcha" {
+			passed, passedErr := s.queries.DualCaptchaPassed(retryCtx, pending.ID)
+			if passedErr != nil || passed {
+				return false, passedErr
+			}
+		}
+		return true, nil
+	}
 	action, err := s.guardedCleanup(ctx, dispatchKey, pending.ChatID, pending.UserID, dispatchKind, func() (string, error) {
-		return s.applyVerificationFailActionLocked(chat, user, failAction)
+		executedCleanup = true
+		return s.applyVerificationFailActionWithRecovery(ctx, chat, user, failAction, canRetryCleanup)
 	})
 	if err != nil {
 		if errors.Is(err, errCleanupManualReview) {
-			return verificationExpiryRetry(time.Now().Add(time.Hour), "verification action requires administrator review"), nil
+			if !executedCleanup {
+				resolvedAction, reconciled, reconcileErr := s.reconcileDispatchedVerificationCleanup(ctx, dispatchKey, chat, user, failAction)
+				if reconcileErr != nil {
+					s.logger.Warn(
+						"reconcile dispatched verification cleanup failed",
+						zap.Error(redact.Error(reconcileErr)),
+						zap.String("dispatch_key", dispatchKey),
+						zap.Int64("chat_id", pending.ChatID),
+						zap.Int64("user_id", pending.UserID),
+						zap.String("fail_action", failAction),
+					)
+				} else if reconciled {
+					action = resolvedAction
+					err = nil
+				}
+			}
+			if err != nil {
+				s.logger.Warn(
+					"verification cleanup requires administrator review",
+					zap.Error(redact.Error(err)),
+					zap.String("dispatch_key", dispatchKey),
+					zap.Int64("chat_id", pending.ChatID),
+					zap.Int64("user_id", pending.UserID),
+					zap.String("fail_action", failAction),
+					zap.Bool("executed_now", executedCleanup),
+				)
+				return verificationExpiryRetry(time.Now().Add(time.Hour), "verification action requires administrator review"), nil
+			}
+		} else {
+			retryAt = s.openTelegramCleanupCooldown(ctx, chat, policy.JoinProtection, err)
+			return verificationExpiryRetry(retryAt, redact.ErrorString(err)), nil
 		}
-		retryAt = s.openTelegramCleanupCooldown(ctx, chat, policy.JoinProtection, err)
-		return verificationExpiryRetry(retryAt, redact.ErrorString(err)), nil
 	}
 	if action == "partial_kick" {
 		if err := s.recordVerificationCase(ctx, pending, user, "kick", "verify_timeout", "partial"); err != nil {
@@ -2529,7 +2585,16 @@ func (s *Service) failVerificationImmediately(ctx context.Context, chat *tele.Ch
 		return fmt.Errorf("验证处理部分完成，请联系管理员核查")
 	}
 	action, err := s.guardedCleanup(ctx, verificationCleanupKey(pending), pending.ChatID, pending.UserID, "verification:"+rule, func() (string, error) {
-		return s.applyVerificationFailActionLocked(chat, user, failAction)
+		return s.applyVerificationFailActionWithRecovery(ctx, chat, user, failAction, func(retryCtx context.Context) (bool, error) {
+			if rule != "verify_admin_reject" && s.exemptUser(retryCtx, chat, user) {
+				return false, nil
+			}
+			activeNow, activeErr := s.queries.GetActivePendingVerification(retryCtx, store.GetPendingVerificationParams{ChatID: chat.ID, UserID: user.ID})
+			if activeErr != nil {
+				return false, activeErr
+			}
+			return activeNow.ID == pending.ID, nil
+		})
 	})
 	if err != nil {
 		return err

@@ -63,6 +63,13 @@ func (s *Service) guardedCleanup(ctx context.Context, key string, chatID, userID
 		}
 		return "", errors.Join(err, errCleanupNotDispatched, errCleanupManualReview)
 	}
+	var cleanupNotSent *cleanupNotSentError
+	if errors.As(err, &cleanupNotSent) {
+		if e := s.queries.ClearCleanupDispatch(ctx, key); e != nil {
+			return "", errors.Join(err, e, errCleanupManualReview)
+		}
+		return "", errors.Join(err, errCleanupNotDispatched)
+	}
 	var partial *actionAppliedError
 	if errors.As(err, &partial) {
 		if e := s.queries.CompleteCleanupDispatch(ctx, key, "partial_kick"); e != nil {

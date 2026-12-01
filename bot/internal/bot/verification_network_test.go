@@ -101,7 +101,7 @@ func TestVerificationStartHTTPClientNegotiatesHTTP2(t *testing.T) {
 	defer srv.Close()
 
 	client := verificationStartHTTPClient()
-	tr := client.Transport.(*http.Transport)
+	tr := client.Transport.(telegramDefaultAwareTransport).tuned
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 
 	resp, err := client.Get(srv.URL)
@@ -184,5 +184,26 @@ func TestVerificationFailureNotice(t *testing.T) {
 		if strings.Contains(technical, value) {
 			t.Fatalf("technical error leaked in group notice: %s", technical)
 		}
+	}
+}
+
+func TestTransientVerificationNetworkErrorIncludesHTTP2Loss(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"http2 lost", errors.New(`telebot: Post "https://api.telegram.org/bot[REDACTED]/kickChatMember": http2: client connection lost`), true},
+		{"http2 goaway", errors.New("http2: server sent GOAWAY"), true},
+		{"closed idle", errors.New("http: server closed idle connection"), true},
+		{"closed conn", errors.New("use of closed network connection"), true},
+		{"telegram 400", &tele.Error{Code: 400, Description: "Bad Request: user not found"}, false},
+		{"context canceled", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := transientVerificationNetworkError(tc.err); got != tc.want {
+				t.Fatalf("got %v want %v for %v", got, tc.want, tc.err)
+			}
+		})
 	}
 }

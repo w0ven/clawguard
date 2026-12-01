@@ -1131,14 +1131,29 @@ func (s *Service) ProcessJoinProtectionCleanupFallbacks(ctx context.Context, lim
 					if task.Action == joinProtectionActionTemporaryBan || task.Action == joinProtectionActionTemporaryRestrict {
 						return task.Action, s.applyJoinProtectionTemporaryActionLocked(chat, user, task.Action, task.ActionUntil)
 					}
-					return s.applyVerificationFailActionLocked(chat, user, task.Action)
+					return s.applyVerificationFailActionWithRecovery(ctx, chat, user, task.Action, func(retryCtx context.Context) (bool, error) {
+						state, stateErr := s.GetSystemState(retryCtx)
+						if stateErr != nil || state.Frozen || state.ActionsPaused {
+							return false, stateErr
+						}
+						if s.exemptUser(retryCtx, chat, user) {
+							return false, nil
+						}
+						return s.membershipSessionCurrent(retryCtx, task.ChatID, task.UserID, task.MembershipGeneration)
+					})
 				})
 			} else {
 				action, actionErr = s.guardedCleanup(ctx, dispatchKey, task.ChatID, task.UserID, dispatchKind, func() (string, error) {
 					if task.Action == joinProtectionActionTemporaryBan || task.Action == joinProtectionActionTemporaryRestrict {
 						return task.Action, s.applyJoinProtectionTemporaryActionLocked(chat, user, task.Action, task.ActionUntil)
 					}
-					return s.applyVerificationFailActionLocked(chat, user, task.Action)
+					return s.applyVerificationFailActionWithRecovery(ctx, chat, user, task.Action, func(retryCtx context.Context) (bool, error) {
+						state, stateErr := s.GetSystemState(retryCtx)
+						if stateErr != nil || state.Frozen || state.ActionsPaused {
+							return false, stateErr
+						}
+						return !s.exemptUser(retryCtx, chat, user), nil
+					})
 				})
 			}
 			var partial *actionAppliedError
@@ -1378,6 +1393,14 @@ func (s *Service) handleJoinProtectionCleanupExpiry(
 		})
 		if err != nil {
 			if errors.Is(err, errCleanupManualReview) {
+				s.logger.Warn(
+					"join protection cleanup requires administrator review",
+					zap.Error(redact.Error(err)),
+					zap.String("dispatch_key", dispatchKey),
+					zap.Int64("chat_id", pending.ChatID),
+					zap.Int64("user_id", pending.UserID),
+					zap.String("action", payload.Action),
+				)
 				return verificationExpiryRetry(now.Add(time.Hour), "join protection action requires administrator review"), nil
 			}
 			retryAt = s.openTelegramCleanupCooldown(ctx, chat, policy.JoinProtection, err)
@@ -1516,7 +1539,19 @@ func (s *Service) handleVerificationPromptFailure(ctx context.Context, chat *tel
 			}
 			key := membershipCleanupKey("prompt_failure", chat.ID, user.ID, membershipGeneration)
 			result, err := s.guardedCleanup(ctx, key, chat.ID, user.ID, "prompt_failure", func() (string, error) {
-				return s.applyVerificationFailActionLocked(chat, user, policy.Verify.FailAction)
+				return s.applyVerificationFailActionWithRecovery(ctx, chat, user, policy.Verify.FailAction, func(retryCtx context.Context) (bool, error) {
+					state, stateErr := s.GetSystemState(retryCtx)
+					if stateErr != nil || state.Frozen || state.ActionsPaused {
+						return false, stateErr
+					}
+					if s.exemptUser(retryCtx, chat, user) {
+						return false, nil
+					}
+					if membershipGeneration != "" {
+						return s.membershipSessionCurrent(retryCtx, chat.ID, user.ID, membershipGeneration)
+					}
+					return true, nil
+				})
 			})
 			if result == "partial_kick" && err == nil {
 				return "", &actionAppliedError{action: "ban", err: errCleanupManualReview}

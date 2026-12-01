@@ -115,7 +115,7 @@ func verificationStartHTTPClient() *http.Client {
 		return tlsConn, nil
 	}
 	return &http.Client{
-		Transport:     transport,
+		Transport:     telegramDefaultAwareTransport{tuned: transport},
 		Timeout:       8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -144,6 +144,13 @@ func (e *verificationStartNotSentError) Error() string {
 	return "verification start not sent; manual review required: " + e.cause.Error()
 }
 func (e *verificationStartNotSentError) Unwrap() error { return e.cause }
+
+// cleanupNotSentError is only returned when the dedicated no-redirect client
+// proves every cleanup attempt failed before any HTTP request bytes left the host.
+type cleanupNotSentError struct{ cause error }
+
+func (e *cleanupNotSentError) Error() string { return e.cause.Error() }
+func (e *cleanupNotSentError) Unwrap() error { return e.cause }
 
 // Check authoritative DB state rather than cache. The shared safety query
 // rejects group-ban records and active/pending independent AI mute ownership.
@@ -318,7 +325,17 @@ func transientVerificationNetworkError(err error) bool {
 		return true
 	}
 	text := strings.ToLower(err.Error())
-	for _, marker := range []string{"connection reset by peer", "broken pipe", "tls handshake timeout", "i/o timeout", "unexpected eof"} {
+	for _, marker := range []string{
+		"connection reset by peer",
+		"broken pipe",
+		"tls handshake timeout",
+		"i/o timeout",
+		"unexpected eof",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+		"server closed idle connection",
+		"use of closed network connection",
+	} {
 		if strings.Contains(text, marker) {
 			return true
 		}
@@ -427,4 +444,459 @@ func verificationStartFailureNotice(err error) string {
 		suffix = "请检查 bot 是否拥有封禁/禁言成员权限。"
 	}
 	return "⚠️ 新人入群验证启动失败。" + suffix
+}
+
+func isTerminalTelegramMemberInspectError(err error) bool {
+	var tg *tele.Error
+	if !errors.As(err, &tg) || tg == nil || tg.Code < 400 || tg.Code >= 500 {
+		return false
+	}
+	return isTerminalTelegramCleanupError(err)
+}
+
+func memberPresentInChat(m *tele.ChatMember, userID int64) bool {
+	if m == nil || m.User == nil || m.User.ID != userID {
+		return false
+	}
+	return m.Role == tele.Member || (m.Role == tele.Restricted && m.Member)
+}
+
+func (s *Service) inspectCleanupMemberWithRetry(ctx context.Context, b *tele.Bot, chat *tele.Chat, user *tele.User, deadline time.Time, maxProbes int) (*tele.ChatMember, error) {
+	var lastErr error
+	for probe := 0; probe < maxProbes; probe++ {
+		if probe > 0 {
+			if err := waitVerificationRetry(ctx, time.Duration(probe)*500*time.Millisecond); err != nil {
+				return nil, errors.Join(lastErr, err)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, context.DeadlineExceeded
+		}
+		actual, err := b.ChatMemberOf(chat, user)
+		if err == nil {
+			return actual, nil
+		}
+		lastErr = err
+		if !verificationRequestNotSent(err) && !transientVerificationNetworkError(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// applyVerificationFailActionWithRecovery uses the dedicated no-redirect client
+// to distinguish pre-dispatch transport failures from post-handshake uncertainty
+// and inspect Telegram membership before retrying. Services without that client
+// preserve the conservative single-shot path.
+func (s *Service) applyVerificationFailActionWithRecovery(
+	ctx context.Context,
+	chat *tele.Chat,
+	user *tele.User,
+	failAction string,
+	canRetry func(context.Context) (bool, error),
+) (string, error) {
+	b := s.verificationStartBot
+	if b == nil {
+		return s.applyVerificationFailActionLocked(chat, user, failAction)
+	}
+	if chat == nil || user == nil {
+		return "", fmt.Errorf("invalid verification subject")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	deadline := time.Now().Add(25 * time.Second)
+
+	switch failAction {
+	case "", "kick":
+		return s.kickVerificationWithRecovery(ctx, b, chat, user, deadline, canRetry)
+	case "ban":
+		return s.banVerificationWithRecovery(ctx, b, chat, user, deadline, canRetry)
+	case "mute_permanent":
+		return s.muteVerificationWithRecovery(ctx, b, chat, user, deadline, canRetry)
+	default:
+		s.logger.Warn("unknown verify fail action, fallback to kick", zap.Int64("chat_id", chat.ID), zap.Int64("user_id", user.ID), zap.String("fail_action", failAction))
+		return s.kickVerificationWithRecovery(ctx, b, chat, user, deadline, canRetry)
+	}
+}
+
+func (s *Service) checkCleanupRetryAllowed(ctx context.Context, canRetry func(context.Context) (bool, error)) (bool, error) {
+	if canRetry == nil {
+		return true, nil
+	}
+	return canRetry(ctx)
+}
+
+func (s *Service) kickVerificationWithRecovery(
+	ctx context.Context,
+	b *tele.Bot,
+	chat *tele.Chat,
+	user *tele.User,
+	deadline time.Time,
+	canRetry func(context.Context) (bool, error),
+) (string, error) {
+	member := &tele.ChatMember{User: user}
+	var lastBanErr error
+	allPreDispatch := true
+	banned := false
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := waitVerificationRetry(ctx, time.Duration(attempt)*400*time.Millisecond); err != nil {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, err))}
+				}
+				return "", fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, err))
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			allowed, err := s.checkCleanupRetryAllowed(ctx, canRetry)
+			if err != nil || !allowed {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, err))}
+				}
+				return "", fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, err))
+			}
+		}
+
+		banErr := telegramConfirmedBan(b, chat, member)
+		if banErr == nil {
+			banned = true
+			break
+		}
+		lastBanErr = banErr
+		if isExplicitTelegramRejection(banErr) {
+			return "", fmt.Errorf("kick user via ban: %w", banErr)
+		}
+		preDispatch := verificationRequestNotSent(banErr)
+		if !preDispatch {
+			allPreDispatch = false
+		}
+		if !preDispatch && !transientVerificationNetworkError(banErr) {
+			return "", fmt.Errorf("kick user via ban: %w", banErr)
+		}
+		if preDispatch {
+			continue
+		}
+
+		// Post-handshake transport uncertainty: inspect Telegram state before
+		// deciding whether the ban took effect or was dropped.
+		if err := waitVerificationRetry(ctx, 400*time.Millisecond); err != nil {
+			return "", fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, err))
+		}
+		actual, inspectErr := s.inspectCleanupMemberWithRetry(ctx, b, chat, user, deadline, 2)
+		if inspectErr != nil {
+			if isTerminalTelegramMemberInspectError(inspectErr) {
+				return "already_absent", nil
+			}
+			return "", fmt.Errorf("kick user via ban: %w", errors.Join(lastBanErr, inspectErr))
+		}
+		if actual == nil || actual.User == nil || actual.User.ID != user.ID {
+			return "", fmt.Errorf("kick user via ban: %w", lastBanErr)
+		}
+		if actual.Role == tele.Left {
+			return "already_absent", nil
+		}
+		if !memberPresentInChat(actual, user.ID) {
+			// Never unban an unconfirmed kick/ban: an existing ban may belong to
+			// an independent moderation decision.
+			return "", fmt.Errorf("kick user via ban: %w", lastBanErr)
+		}
+		if attempt == 2 {
+			return "", fmt.Errorf("kick user via ban: %w", lastBanErr)
+		}
+	}
+
+	if !banned {
+		if allPreDispatch {
+			return "", &cleanupNotSentError{cause: fmt.Errorf("kick user via ban: %w", lastBanErr)}
+		}
+		return "", fmt.Errorf("kick user via ban: %w", lastBanErr)
+	}
+
+	// Ban is confirmed to be created by this operation; bounded unban retries
+	// are safe and prevent transient network glitches from stranding partial_kick.
+	var lastUnbanErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := waitVerificationRetry(ctx, time.Duration(attempt)*400*time.Millisecond); err != nil {
+				lastUnbanErr = errors.Join(lastUnbanErr, err)
+				break
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+		}
+		unbanErr := telegramConfirmedUnban(b, chat, user)
+		if unbanErr == nil {
+			return "kick", nil
+		}
+		if isExplicitTelegramRejection(unbanErr) && isTerminalTelegramCleanupError(unbanErr) && !isAlreadyBannedTelegramError(unbanErr) {
+			return "kick", nil
+		}
+		lastUnbanErr = unbanErr
+		preDispatch := verificationRequestNotSent(unbanErr)
+		if !preDispatch && !transientVerificationNetworkError(unbanErr) {
+			break
+		}
+		if preDispatch {
+			continue
+		}
+		if err := waitVerificationRetry(ctx, 400*time.Millisecond); err != nil {
+			lastUnbanErr = errors.Join(lastUnbanErr, err)
+			break
+		}
+		actual, inspectErr := s.inspectCleanupMemberWithRetry(ctx, b, chat, user, deadline, 2)
+		if inspectErr != nil {
+			if isTerminalTelegramMemberInspectError(inspectErr) {
+				return "kick", nil
+			}
+			lastUnbanErr = errors.Join(lastUnbanErr, inspectErr)
+			break
+		}
+		if actual == nil || actual.User == nil || actual.User.ID != user.ID {
+			break
+		}
+		if actual.Role == tele.Left {
+			return "kick", nil
+		}
+		if actual.Role != tele.Kicked {
+			break
+		}
+	}
+
+	return "", &actionAppliedError{action: "ban", err: fmt.Errorf("unban kicked user: %w", lastUnbanErr)}
+}
+
+func (s *Service) banVerificationWithRecovery(
+	ctx context.Context,
+	b *tele.Bot,
+	chat *tele.Chat,
+	user *tele.User,
+	deadline time.Time,
+	canRetry func(context.Context) (bool, error),
+) (string, error) {
+	member := &tele.ChatMember{User: user}
+	var lastErr error
+	allPreDispatch := true
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := waitVerificationRetry(ctx, time.Duration(attempt)*400*time.Millisecond); err != nil {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("ban user: %w", errors.Join(lastErr, err))}
+				}
+				return "", fmt.Errorf("ban user: %w", errors.Join(lastErr, err))
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			allowed, err := s.checkCleanupRetryAllowed(ctx, canRetry)
+			if err != nil || !allowed {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("ban user: %w", errors.Join(lastErr, err))}
+				}
+				return "", fmt.Errorf("ban user: %w", errors.Join(lastErr, err))
+			}
+		}
+
+		err := telegramConfirmedBan(b, chat, member)
+		if err == nil {
+			return "ban", nil
+		}
+		lastErr = err
+		if isExplicitTelegramRejection(err) {
+			return "", fmt.Errorf("ban user: %w", err)
+		}
+		preDispatch := verificationRequestNotSent(err)
+		if !preDispatch {
+			allPreDispatch = false
+		}
+		if !preDispatch && !transientVerificationNetworkError(err) {
+			return "", fmt.Errorf("ban user: %w", err)
+		}
+		if preDispatch {
+			continue
+		}
+
+		if err := waitVerificationRetry(ctx, 400*time.Millisecond); err != nil {
+			return "", fmt.Errorf("ban user: %w", errors.Join(lastErr, err))
+		}
+		actual, inspectErr := s.inspectCleanupMemberWithRetry(ctx, b, chat, user, deadline, 2)
+		if inspectErr != nil {
+			return "", fmt.Errorf("ban user: %w", errors.Join(lastErr, inspectErr))
+		}
+		if actual == nil || actual.User == nil || actual.User.ID != user.ID {
+			return "", fmt.Errorf("ban user: %w", lastErr)
+		}
+		if actual.Role == tele.Kicked {
+			return "ban", nil
+		}
+		if !memberPresentInChat(actual, user.ID) {
+			return "", fmt.Errorf("ban user: %w", lastErr)
+		}
+		if attempt == 2 {
+			return "", fmt.Errorf("ban user: %w", lastErr)
+		}
+	}
+
+	if allPreDispatch {
+		return "", &cleanupNotSentError{cause: fmt.Errorf("ban user: %w", lastErr)}
+	}
+	return "", fmt.Errorf("ban user: %w", lastErr)
+}
+
+func (s *Service) muteVerificationWithRecovery(
+	ctx context.Context,
+	b *tele.Bot,
+	chat *tele.Chat,
+	user *tele.User,
+	deadline time.Time,
+	canRetry func(context.Context) (bool, error),
+) (string, error) {
+	member := &tele.ChatMember{
+		User:            user,
+		Rights:          tele.NoRights(),
+		RestrictedUntil: 0,
+	}
+	var lastErr error
+	allPreDispatch := true
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := waitVerificationRetry(ctx, time.Duration(attempt)*400*time.Millisecond); err != nil {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, err))}
+				}
+				return "", fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, err))
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			allowed, err := s.checkCleanupRetryAllowed(ctx, canRetry)
+			if err != nil || !allowed {
+				if allPreDispatch {
+					return "", &cleanupNotSentError{cause: fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, err))}
+				}
+				return "", fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, err))
+			}
+		}
+
+		err := telegramConfirmedRestrict(b, chat, member)
+		if err == nil {
+			return "mute", nil
+		}
+		lastErr = err
+		if isExplicitTelegramRejection(err) {
+			return "", fmt.Errorf("mute user permanently: %w", err)
+		}
+		preDispatch := verificationRequestNotSent(err)
+		if !preDispatch {
+			allPreDispatch = false
+		}
+		if !preDispatch && !transientVerificationNetworkError(err) {
+			return "", fmt.Errorf("mute user permanently: %w", err)
+		}
+		if preDispatch {
+			continue
+		}
+
+		if err := waitVerificationRetry(ctx, 400*time.Millisecond); err != nil {
+			return "", fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, err))
+		}
+		actual, inspectErr := s.inspectCleanupMemberWithRetry(ctx, b, chat, user, deadline, 2)
+		if inspectErr != nil {
+			if isTerminalTelegramMemberInspectError(inspectErr) {
+				return "already_absent", nil
+			}
+			return "", fmt.Errorf("mute user permanently: %w", errors.Join(lastErr, inspectErr))
+		}
+		if actual == nil || actual.User == nil || actual.User.ID != user.ID {
+			return "", fmt.Errorf("mute user permanently: %w", lastErr)
+		}
+		if actual.Role == tele.Left {
+			return "already_absent", nil
+		}
+		if verificationRestrictionApplied(actual) {
+			return "mute", nil
+		}
+		if !memberPresentInChat(actual, user.ID) {
+			return "", fmt.Errorf("mute user permanently: %w", lastErr)
+		}
+		if attempt == 2 {
+			return "", fmt.Errorf("mute user permanently: %w", lastErr)
+		}
+	}
+
+	if allPreDispatch {
+		return "", &cleanupNotSentError{cause: fmt.Errorf("mute user permanently: %w", lastErr)}
+	}
+	return "", fmt.Errorf("mute user permanently: %w", lastErr)
+}
+
+// reconcileDispatchedVerificationCleanup performs a read-only Telegram membership
+// check for an already-dispatched verification cleanup. It never replays any
+// mutating Telegram API call; it only settles dispatches whose target outcome is
+// already unambiguously established on Telegram.
+func (s *Service) reconcileDispatchedVerificationCleanup(
+	ctx context.Context,
+	dispatchKey string,
+	chat *tele.Chat,
+	user *tele.User,
+	failAction string,
+) (string, bool, error) {
+	b := s.verificationStartBot
+	if b == nil || s.queries == nil || dispatchKey == "" || chat == nil || user == nil {
+		return "", false, nil
+	}
+	state, _, err := s.queries.CleanupDispatchState(ctx, dispatchKey)
+	if err != nil || state != "dispatched" {
+		return "", false, err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	actual, inspectErr := s.inspectCleanupMemberWithRetry(probeCtx, b, chat, user, time.Now().Add(15*time.Second), 2)
+	resolved := ""
+	if inspectErr != nil {
+		if isTerminalTelegramMemberInspectError(inspectErr) && failAction != "ban" {
+			resolved = "already_absent"
+		} else {
+			return "", false, inspectErr
+		}
+	} else if actual != nil && actual.User != nil && actual.User.ID == user.ID {
+		switch failAction {
+		case "ban":
+			if actual.Role == tele.Kicked {
+				resolved = "ban"
+			}
+		case "mute_permanent":
+			if actual.Role == tele.Left {
+				resolved = "already_absent"
+			} else if verificationRestrictionApplied(actual) {
+				resolved = "mute"
+			}
+		default: // "", "kick", unknown fallback to kick
+			if actual.Role == tele.Left {
+				resolved = "already_absent"
+			}
+		}
+	}
+	if resolved == "" {
+		return "", false, nil
+	}
+	if err := s.queries.CompleteCleanupDispatch(ctx, dispatchKey, resolved); err != nil {
+		return "", false, err
+	}
+	s.logger.Info(
+		"reconciled dispatched verification cleanup from telegram member state",
+		zap.String("dispatch_key", dispatchKey),
+		zap.Int64("chat_id", chat.ID),
+		zap.Int64("user_id", user.ID),
+		zap.String("fail_action", failAction),
+		zap.String("resolved_action", resolved),
+	)
+	return resolved, true, nil
 }
